@@ -1,254 +1,323 @@
 import time
 import requests
 import pandas as pd
-import numpy as np
 from datetime import datetime, timezone, timedelta
+from collections import deque
 
 # ==================== 配置区 ====================
-SYMBOL = "BTC-USDT"
-BB_PERIOD = 20
-BB_STD = 2
 SERVERCHAN_SENDKEY = "SCT440554TBR9un4ZZPUOu6r28LJvNDpY8"
-SIGNAL_COOLDOWN = 120
 
-# 北京时间
-TZ_BJ = timezone(timedelta(hours=8))
+SYMBOLS = ["BTC-USDT", "ETH-USDT"]
+CHECK_INTERVAL = 20
+MIN_BUY_SELL_RATIO = 2.8
+MIN_SELL_BUY_RATIO = 2.8
 
-# ==================== 全局状态 ====================
-last_signal_time = 0
-stats = {
-    "3m": {"win": 0, "total": 0},
-    "5m": {"win": 0, "total": 0}
+# 15分钟优先阈值
+NEAR_LOWER_15 = 0.30
+NEAR_MID_15 = 0.20
+NEAR_UPPER_15 = 0.35          # 距离上轨小于这个值视为贴上轨，不做多
+
+NEAR_LOWER_5 = 0.20
+NEAR_LOWER_3 = 0.18
+
+SIGNAL_COOLDOWN = 180
+PRICE_DIFF_LIMIT = 0.15
+BBW_RANGE_THRESHOLD = 2.2
+
+HK_TZ = timezone(timedelta(hours=8))
+
+states = {
+    "BTC-USDT": {
+        "pending": deque(),
+        "stats_3m": {"win": 0, "total": 0},
+        "stats_5m": {"win": 0, "total": 0},
+        "last_long_price": 0, "last_short_price": 0,
+        "last_long_time": 0, "last_short_time": 0,
+    },
+    "ETH-USDT": {
+        "pending": deque(),
+        "stats_3m": {"win": 0, "total": 0},
+        "stats_5m": {"win": 0, "total": 0},
+        "last_long_price": 0, "last_short_price": 0,
+        "last_long_time": 0, "last_short_time": 0,
+    }
 }
 
-# ==================== 工具函数 ====================
-def now_bj():
-    return datetime.now(TZ_BJ)
+def now_hk():
+    return datetime.now(HK_TZ)
 
-def get_okx_klines(interval, limit=50):
-    url = "https://www.okx.com/api/v5/market/candles"
-    params = {"instId": SYMBOL, "bar": interval, "limit": str(limit)}
-    r = requests.get(url, params=params, timeout=10)
-    data = r.json()
-    
-    if data.get("code") != "0" or not data.get("data"):
-        raise Exception(f"OKX K线获取失败: {data}")
-    
-    df = pd.DataFrame(data["data"], columns=[
-        "ts", "open", "high", "low", "close", "vol", "volCcy", "volCcyQuote", "confirm"
-    ])
-    df = df.iloc[::-1].reset_index(drop=True)
-    df["close"] = df["close"].astype(float)
-    df["volume"] = df["vol"].astype(float)
-    return df
-
-def bollinger_bands(df, period=20, std=2):
-    close = df["close"]
-    ma = close.rolling(period).mean()
-    std_dev = close.rolling(period).std()
-    upper = ma + std * std_dev
-    lower = ma - std * std_dev
-    return ma.iloc[-1], upper.iloc[-1], lower.iloc[-1]
-
-def get_okx_orderbook_strength():
-    url = "https://www.okx.com/api/v5/market/books"
-    params = {"instId": SYMBOL, "sz": 10}
-    r = requests.get(url, params=params, timeout=5)
-    data = r.json()
-    
-    if data.get("code") != "0" or not data.get("data"):
-        raise Exception("OKX盘口获取失败")
-    
-    book = data["data"][0]
-    bid_vol = sum(float(b[1]) for b in book["bids"][:5])
-    ask_vol = sum(float(a[1]) for a in book["asks"][:5])
-    
-    if ask_vol == 0:
-        return 999
-    return bid_vol / ask_vol
-
-def is_bb_flat(ma, upper, lower, threshold=0.0020):
-    width = (upper - lower) / ma
-    return width < threshold
-
-def send_wechat(title, content):
+def send_wechat(title: str, content: str):
     url = f"https://sctapi.ftqq.com/{SERVERCHAN_SENDKEY}.send"
     data = {"title": title, "desp": content}
     try:
-        requests.post(url, data=data, timeout=8)
+        resp = requests.post(url, data=data, timeout=10)
+        print("微信提醒发送成功" if resp.json().get("code") == 0 else f"发送失败: {resp.text}")
     except Exception as e:
-        print(f"推送失败: {e}")
+        print(f"微信发送异常: {e}")
 
-def get_winrate(period):
-    s = stats[period]
-    if s["total"] == 0:
-        return "0.0% (0/0)"
-    rate = s["win"] / s["total"] * 100
-    return f"{rate:.1f}% ({s['win']}/{s['total']})"
-
-# ==================== 信号逻辑 ====================
-def check_signal():
-    global last_signal_time
-    
-    now = time.time()
-    if now - last_signal_time < SIGNAL_COOLDOWN:
-        return None, "冷却中"
-    
+def get_okx_orderbook(symbol):
     try:
-        df_1m = get_okx_klines("1m")
-        df_3m = get_okx_klines("3m")
-        df_5m = get_okx_klines("5m")
-        df_15m = get_okx_klines("15m")
+        url = f"https://www.okx.com/api/v5/market/books?instId={symbol}&sz=10"
+        data = requests.get(url, timeout=5).json()
+        if data.get("code") != "0" or not data.get("data"):
+            return 0, 0
+        bids = sum(float(p) * float(q) for p, q, _, _ in data["data"][0]["bids"])
+        asks = sum(float(p) * float(q) for p, q, _, _ in data["data"][0]["asks"])
+        return bids, asks
     except Exception as e:
-        return None, f"获取K线失败: {e}"
-    
-    ma3, up3, low3 = bollinger_bands(df_3m)
-    ma5, up5, low5 = bollinger_bands(df_5m)
-    ma15, up15, low15 = bollinger_bands(df_15m)
-    
-    price = df_1m["close"].iloc[-1]
-    
-    flat_score = sum([
-        is_bb_flat(ma3, up3, low3),
-        is_bb_flat(ma5, up5, low5),
-        is_bb_flat(ma15, up15, low15)
-    ])
-    
+        print(f"{symbol} 订单簿错误: {e}")
+        return 0, 0
+
+def get_okx_klines(symbol, interval="15m", limit=100):
     try:
-        strength = get_okx_orderbook_strength()
+        url = f"https://www.okx.com/api/v5/market/candles?instId={symbol}&bar={interval}&limit={limit}"
+        data = requests.get(url, timeout=5).json()
+        if data.get("code") != "0" or not data.get("data"):
+            raise ValueError("K线数据异常")
+        rows = data["data"][::-1]
+        df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "vol", "volCcy", "volCcyQuote", "confirm"])
+        df["close"] = df["close"].astype(float)
+        return df
     except Exception as e:
-        return None, f"盘口获取失败: {e}"
-    
-    vol_1m = df_1m["volume"].iloc[-3:].mean()
-    vol_prev = df_1m["volume"].iloc[-6:-3].mean()
-    vol_up = vol_1m > vol_prev * 1.05
-    
-    # 做多
-    near_15_lower = price <= low15 * 1.0025
-    near_15_mid   = abs(price - ma15) / ma15 < 0.0018
-    not_near_upper = price < up15 * 0.9980
-    
-    long_ok = (
-        (near_15_lower or near_15_mid) and
-        not_near_upper and
-        flat_score >= 1 and
-        strength > 1.15 and
-        vol_up
-    )
-    
-    # 做空
-    near_15_upper = price >= up15 * 0.9975
-    near_15_mid_s = abs(price - ma15) / ma15 < 0.0018
-    not_near_lower = price > low15 * 1.0020
-    
-    short_ok = (
-        (near_15_upper or near_15_mid_s) and
-        not_near_lower and
-        flat_score >= 1 and
-        strength < 0.87 and
-        vol_up
-    )
-    
-    if long_ok:
-        last_signal_time = now
-        return "LONG", f"做多 | 价格:{price:.1f} | 买/卖比:{strength:.2f}"
-    
-    if short_ok:
-        last_signal_time = now
-        return "SHORT", f"做空 | 价格:{price:.1f} | 买/卖比:{strength:.2f}"
-    
-    return None, "无信号"
+        print(f"{symbol} {interval} K线失败: {e}")
+        return None
 
-# ==================== 实时模拟 3分钟 + 5分钟（含胜率） ====================
-def simulate_realtime(direction="LONG"):
-    entry_price = float(get_okx_klines("1m", 5)["close"].iloc[-1])
-    entry_time = now_bj()
-    direction_cn = "做多" if direction == "LONG" else "做空"
-    
-    # 1. 推送开仓信号
-    send_wechat(
-        f"【信号触发】BTC {direction_cn}",
-        f"信号方向：{direction_cn}\n"
-        f"开仓时间：{entry_time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-        f"开仓价格：{entry_price:.1f}\n"
-        f"开始实时验证 3分钟 & 5分钟事件"
-    )
-    
-    # 2. 等待3分钟后验证
-    time.sleep(3 * 60 + 5)
-    price_3m = float(get_okx_klines("1m", 5)["close"].iloc[-1])
-    time_3m = now_bj()
-    
-    win_3m = (price_3m > entry_price) if direction == "LONG" else (price_3m < entry_price)
-    
-    stats["3m"]["total"] += 1
-    if win_3m:
-        stats["3m"]["win"] += 1
-    
-    result_3m = "成功 ✅" if win_3m else "失败 ❌"
-    
-    send_wechat(
-        f"【3分钟验证】BTC {direction_cn}信号",
-        f"验证时间：{time_3m.strftime('%H:%M:%S')}\n"
-        f"信号方向：{direction_cn}\n"
-        f"开仓价格：{entry_price:.1f}\n"
-        f"当前价格：{price_3m:.1f}\n"
-        f"结果：{result_3m}\n"
-        f"当前3分钟成功率：{get_winrate('3m')}"
-    )
-    
-    # 3. 再等2分钟到5分钟后验证
-    time.sleep(2 * 60 + 3)
-    price_5m = float(get_okx_klines("1m", 5)["close"].iloc[-1])
-    time_5m = now_bj()
-    
-    win_5m = (price_5m > entry_price) if direction == "LONG" else (price_5m < entry_price)
-    
-    stats["5m"]["total"] += 1
-    if win_5m:
-        stats["5m"]["win"] += 1
-    
-    result_5m = "成功 ✅" if win_5m else "失败 ❌"
-    
-    send_wechat(
-        f"【5分钟验证】BTC {direction_cn}信号",
-        f"验证时间：{time_5m.strftime('%H:%M:%S')}\n"
-        f"信号方向：{direction_cn}\n"
-        f"开仓价格：{entry_price:.1f}\n"
-        f"当前价格：{price_5m:.1f}\n"
-        f"结果：{result_5m}\n"
-        f"当前5分钟成功率：{get_winrate('5m')}"
-    )
-    
-    print(f"[{entry_time.strftime('%H:%M:%S')}] {direction_cn} | "
-          f"3m:{result_3m} | 5m:{result_5m} | "
-          f"3m胜率:{get_winrate('3m')} | 5m胜率:{get_winrate('5m')}")
+def get_current_price(symbol):
+    try:
+        url = f"https://www.okx.com/api/v5/market/ticker?instId={symbol}"
+        data = requests.get(url, timeout=5).json()
+        if data.get("code") == "0" and data.get("data"):
+            return float(data["data"][0]["last"])
+    except:
+        pass
+    return None
 
-# ==================== 主循环 ====================
-def main():
-    print("信号系统启动（实时验证 + 胜率统计）...")
-    send_wechat(
-        "系统上线",
-        "事件合约信号系统已启动\n"
-        "时区：GMT+8（北京时间）\n"
-        "信号后实时模拟开单并验证3分钟 & 5分钟结果\n"
-        "同时统计累计胜率"
-    )
-    
-    while True:
-        try:
-            direction, reason = check_signal()
-            if direction:
-                print(f"[{now_bj().strftime('%H:%M:%S')}] 触发信号 → {reason}")
-                simulate_realtime(direction=direction)
-            else:
-                print(f"[{now_bj().strftime('%H:%M:%S')}] {reason}")
-            
-            time.sleep(12)
-            
-        except Exception as e:
-            print(f"主循环错误: {e}")
-            time.sleep(20)
+def calculate_bollinger(df, period=20, std=2):
+    df = df.copy()
+    df["ma"] = df["close"].rolling(period).mean()
+    df["std"] = df["close"].rolling(period).std()
+    df["upper"] = df["ma"] + std * df["std"]
+    df["lower"] = df["ma"] - std * df["std"]
+    return df
 
-if __name__ == "__main__":
-    main()
+def get_bb_info(symbol, interval):
+    df = get_okx_klines(symbol, interval)
+    if df is None or len(df) < 30:
+        return None
+    df = calculate_bollinger(df)
+    latest = df.iloc[-1]
+    price = latest["close"]
+    lower = latest["lower"]
+    upper = latest["upper"]
+    mid = latest["ma"]
+    dist_lower = (price - lower) / price * 100 if price > 0 else 999
+    dist_upper = (upper - price) / price * 100 if price > 0 else 999
+    dist_mid = abs(price - mid) / price * 100 if price > 0 else 999
+    bbw = (upper - lower) / mid * 100 if mid > 0 else 999
+    is_ranging = bbw < BBW_RANGE_THRESHOLD
+    return {
+        "price": price, "lower": lower, "upper": upper, "mid": mid,
+        "dist_lower": dist_lower, "dist_upper": dist_upper, "dist_mid": dist_mid,
+        "bbw": bbw, "is_ranging": is_ranging
+    }
+
+def check_pending_signals(symbol):
+    state = states[symbol]
+    now = now_hk()
+    current_price = get_current_price(symbol)
+    if current_price is None:
+        return
+    remaining = deque()
+    name = "BTC" if "BTC" in symbol else "ETH"
+    for sig in state["pending"]:
+        elapsed = (now - sig["time"]).total_seconds()
+        direction_text = "做多" if sig["direction"] == "long" else "做空"
+
+        if not sig["checked_3m"] and elapsed >= 180:
+            win = (current_price > sig["price"]) if sig["direction"] == "long" else (current_price < sig["price"])
+            state["stats_3m"]["total"] += 1
+            if win: state["stats_3m"]["win"] += 1
+            sig["checked_3m"] = True
+            rate = state["stats_3m"]["win"] / state["stats_3m"]["total"] * 100
+            result = "成功 ✅" if win else "失败 ❌"
+            send_wechat(f"【3分钟验证】{name} {direction_text}",
+                        f"**结果**：{result}\n开仓价：{sig['price']:.2f}\n当前价：{current_price:.2f}\n3分钟成功率：{rate:.1f}%（{state['stats_3m']['win']}/{state['stats_3m']['total']}）")
+            print(f">>> {name} 3分钟验证: {result}")
+
+        if not sig["checked_5m"] and elapsed >= 300:
+            win = (current_price > sig["price"]) if sig["direction"] == "long" else (current_price < sig["price"])
+            state["stats_5m"]["total"] += 1
+            if win: state["stats_5m"]["win"] += 1
+            sig["checked_5m"] = True
+            rate = state["stats_5m"]["win"] / state["stats_5m"]["total"] * 100
+            result = "成功 ✅" if win else "失败 ❌"
+            send_wechat(f"【5分钟验证】{name} {direction_text}",
+                        f"**结果**：{result}\n开仓价：{sig['price']:.2f}\n当前价：{current_price:.2f}\n5分钟成功率：{rate:.1f}%（{state['stats_5m']['win']}/{state['stats_5m']['total']}）")
+            print(f">>> {name} 5分钟验证: {result}")
+
+        if not (sig["checked_3m"] and sig["checked_5m"]):
+            remaining.append(sig)
+    state["pending"] = remaining
+
+def get_success_rate_text(symbol):
+    s = states[symbol]
+    r3 = s["stats_3m"]["win"] / s["stats_3m"]["total"] * 100 if s["stats_3m"]["total"] > 0 else 0
+    r5 = s["stats_5m"]["win"] / s["stats_5m"]["total"] * 100 if s["stats_5m"]["total"] > 0 else 0
+    return f"3分钟成功率: {r3:.1f}% ({s['stats_3m']['win']}/{s['stats_3m']['total']})\n5分钟成功率: {r5:.1f}% ({s['stats_5m']['win']}/{s['stats_5m']['total']})"
+
+print("=" * 50)
+print("BTC + ETH 合并监控已启动（新经验逻辑 + GMT+8）")
+print("=" * 50)
+
+while True:
+    try:
+        for symbol in SYMBOLS:
+            name = "BTC" if "BTC" in symbol else "ETH"
+            state = states[symbol]
+            check_pending_signals(symbol)
+
+            ok_bids, ok_asks = get_okx_orderbook(symbol)
+            buy_sell_ratio = ok_bids / ok_asks if ok_asks > 0 else 0
+            sell_buy_ratio = ok_asks / ok_bids if ok_bids > 0 else 0
+
+            bb_15 = get_bb_info(symbol, "15m")
+            bb_5  = get_bb_info(symbol, "5m")
+            bb_3  = get_bb_info(symbol, "3m")
+
+            if bb_15 is None or bb_5 is None or bb_3 is None:
+                print(f"{name} 数据获取失败，跳过")
+                continue
+
+            price = bb_15["price"]
+            now_str = now_hk().strftime("%H:%M:%S")
+            now_ts = time.time()
+
+            # 震荡状态
+            ranging_15 = bb_15["is_ranging"]
+            ranging_5  = bb_5["is_ranging"]
+            ranging_3  = bb_3["is_ranging"]
+            ranging_count = sum([ranging_3, ranging_5, ranging_15])
+
+            # ---------- 做多条件（按新经验） ----------
+            # 1. 15分钟优先：接近下轨 或 中轨下方
+            near_lower_15 = bb_15["dist_lower"] < NEAR_LOWER_15
+            near_mid_15   = bb_15["dist_mid"] < NEAR_MID_15 and price <= bb_15["mid"]
+            pos_15_ok = near_lower_15 or near_mid_15
+
+            # 2. 贴上轨不做多
+            not_near_upper = bb_15["dist_upper"] > NEAR_UPPER_15
+
+            # 3. 3/5分钟配合
+            near_lower_5 = bb_5["dist_lower"] < NEAR_LOWER_5
+            near_lower_3 = bb_3["dist_lower"] < NEAR_LOWER_3
+            tf_support = near_lower_5 or near_lower_3 or ranging_5 or ranging_3
+
+            # 4. 盘口
+            book_ok = buy_sell_ratio >= MIN_BUY_SELL_RATIO
+
+            # 5. 优先15分钟震荡
+            long_signal = pos_15_ok and not_near_upper and tf_support and book_ok
+
+            # ---------- 做空条件（对称） ----------
+            near_upper_15 = bb_15["dist_upper"] < NEAR_LOWER_15
+            near_mid_15_up = bb_15["dist_mid"] < NEAR_MID_15 and price >= bb_15["mid"]
+            pos_15_short = near_upper_15 or near_mid_15_up
+
+            not_near_lower = bb_15["dist_lower"] > NEAR_UPPER_15
+            near_upper_5 = bb_5["dist_upper"] < NEAR_LOWER_5
+            near_upper_3 = bb_3["dist_upper"] < NEAR_LOWER_3
+            tf_support_short = near_upper_5 or near_upper_3 or ranging_5 or ranging_3
+            book_ok_short = sell_buy_ratio >= MIN_SELL_BUY_RATIO
+
+            short_signal = pos_15_short and not_near_lower and tf_support_short and book_ok_short
+
+            rate_text = get_success_rate_text(symbol)
+            print(f"[{now_str} GMT+8] {name}:{price:.2f} | 下轨:{bb_15['dist_lower']:.2f}% 中轨:{bb_15['dist_mid']:.2f}% 上轨:{bb_15['dist_upper']:.2f}% | 买/卖:{buy_sell_ratio:.2f}")
+            print(f"         震荡:3m={ranging_3} 5m={ranging_5} 15m={ranging_15} | {rate_text}")
+
+            # 做多推送
+            if long_signal:
+                price_diff = abs(price - state["last_long_price"]) / price * 100 if state["last_long_price"] > 0 else 999
+                if (now_ts - state["last_long_time"] > SIGNAL_COOLDOWN) and (price_diff > PRICE_DIFF_LIMIT):
+                    state["pending"].append({
+                        "time": now_hk(), "price": price, "direction": "long",
+                        "checked_3m": False, "checked_5m": False
+                    })
+                    flat_tag = f" | {ranging_count}个周期走平" if ranging_count >= 2 else ""
+                    title = f"【{name}做多】建议开3-5分钟{flat_tag}"
+                    content = f"""
+**时间**：{now_str} (GMT+8)
+**{name}当前价格**：{price:.2f}
+
+**15分钟布林带**：
+- 距离下轨：{bb_15['dist_lower']:.2f}%
+- 距离中轨：{bb_15['dist_mid']:.2f}%
+- 距离上轨：{bb_15['dist_upper']:.2f}%
+- 状态：{'震荡' if ranging_15 else '趋势'}
+
+**3/5分钟配合**：
+- 5分钟距离下轨：{bb_5['dist_lower']:.2f}% {'✓' if near_lower_5 else ''}
+- 3分钟距离下轨：{bb_3['dist_lower']:.2f}% {'✓' if near_lower_3 else ''}
+
+**欧意买/卖比**：{buy_sell_ratio:.2f}
+**走平周期数**：{ranging_count}
+
+**历史成功率**：
+{rate_text}
+
+**操作建议**：最小仓位开【看涨】3分钟或5分钟事件合约
+"""
+                    send_wechat(title, content)
+                    print(f">>> {name}做多信号已推送！")
+                    state["last_long_time"] = now_ts
+                    state["last_long_price"] = price
+                else:
+                    print(f"（{name}做多被防重复过滤）")
+
+            # 做空推送
+            if short_signal:
+                price_diff = abs(price - state["last_short_price"]) / price * 100 if state["last_short_price"] > 0 else 999
+                if (now_ts - state["last_short_time"] > SIGNAL_COOLDOWN) and (price_diff > PRICE_DIFF_LIMIT):
+                    state["pending"].append({
+                        "time": now_hk(), "price": price, "direction": "short",
+                        "checked_3m": False, "checked_5m": False
+                    })
+                    flat_tag = f" | {ranging_count}个周期走平" if ranging_count >= 2 else ""
+                    title = f"【{name}做空】建议开3-5分钟{flat_tag}"
+                    content = f"""
+**时间**：{now_str} (GMT+8)
+**{name}当前价格**：{price:.2f}
+
+**15分钟布林带**：
+- 距离上轨：{bb_15['dist_upper']:.2f}%
+- 距离中轨：{bb_15['dist_mid']:.2f}%
+- 距离下轨：{bb_15['dist_lower']:.2f}%
+- 状态：{'震荡' if ranging_15 else '趋势'}
+
+**3/5分钟配合**：
+- 5分钟距离上轨：{bb_5['dist_upper']:.2f}% {'✓' if near_upper_5 else ''}
+- 3分钟距离上轨：{bb_3['dist_upper']:.2f}% {'✓' if near_upper_3 else ''}
+
+**欧意卖/买比**：{sell_buy_ratio:.2f}
+**走平周期数**：{ranging_count}
+
+**历史成功率**：
+{rate_text}
+
+**操作建议**：最小仓位开【看跌】3分钟或5分钟事件合约
+"""
+                    send_wechat(title, content)
+                    print(f">>> {name}做空信号已推送！")
+                    state["last_short_time"] = now_ts
+                    state["last_short_price"] = price
+                else:
+                    print(f"（{name}做空被防重复过滤）")
+
+            if not long_signal and not short_signal:
+                print(f"{name} 暂无信号")
+
+    except Exception as e:
+        print(f"主循环错误: {e}")
+        time.sleep(10)
+
+    time.sleep(CHECK_INTERVAL)
